@@ -90,15 +90,17 @@ const loading = ref(false)
 const error = ref('')
 
 onMounted(() => {
-  // 如果有记住的用户信息，自动填充
-  if (authStore.currentUser && authStore.rememberMe) {
-    username.value = authStore.currentUser.username
+  // 「记住密码」：回填用户名和密码，登录只需点一下按钮
+  const cred = authStore.rememberedCredential
+  if (cred) {
+    username.value = cred.username
+    password.value = cred.password
     rememberMe.value = true
   }
 })
 
 const handleLogin = async () => {
-  if (!username.value || !password.value) {
+  if (!username.value.trim() || !password.value) {
     error.value = '请输入用户名和密码'
     return
   }

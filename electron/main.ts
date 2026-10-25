@@ -1,32 +1,34 @@
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from 'electron'
 import * as path from 'path'
-import Store from 'electron-store'
-import type { User, Habit, CheckinRecord } from './types'
+import * as fs from 'fs'
+import {
+  initDatabase,
+  closeDatabase,
+  registerUser,
+  verifyLogin,
+  deleteUser,
+  getHabits,
+  upsertHabit,
+  deleteHabitCascade,
+  getCheckinRecords,
+  addCheckin,
+  removeCheckin,
+  exportAll,
+  replaceAll
+} from './db'
+import type { Habit, CheckinRecord } from '../shared/types'
 
-interface Database {
-  users: User[]
-  habits: Habit[]
-  checkinRecords: CheckinRecord[]
+// 详细日志用 HABITEASE_VERBOSE=1 开启，默认静默（旧版每次操作打印全量数据，
+// 是开发模式卡顿的主因之一，也存在数据泄露面）
+const verbose = process.env.HABITEASE_VERBOSE === '1'
+function log(...args: unknown[]) {
+  if (verbose) console.log('[main]', ...args)
 }
-
-const defaultData: Database = {
-  users: [],
-  habits: [],
-  checkinRecords: []
-}
-
-// 初始化 electron-store
-const store = new Store({
-  defaults: defaultData,
-  name: 'habitease'
-})
-
-console.log('====================================')
-console.log('Electron Store 数据位置:', store.path)
-console.log('当前存储的数据:', store.store)
-console.log('====================================')
 
 let mainWindow: BrowserWindow | null = null
+
+// 去掉顶部 File/Edit/View 默认菜单栏（独立小工具应用不需要）
+Menu.setApplicationMenu(null)
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -34,7 +36,6 @@ function createWindow() {
     height: 800,
     minWidth: 800,
     minHeight: 600,
-    icon: path.join(__dirname, '../build/icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -46,98 +47,198 @@ function createWindow() {
     mainWindow.loadURL('http://localhost:3001')
     mainWindow.webContents.openDevTools()
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
+    // 编译输出位于 dist-electron/electron/，dist 目录在项目根
+    mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'))
   }
+
+  // 禁止在应用内打开新窗口；http(s) 链接交给系统浏览器
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const protocol = new URL(url).protocol
+      if (protocol === 'http:' || protocol === 'https:') shell.openExternal(url)
+    } catch {
+      // 非法 URL 直接拒绝
+    }
+    return { action: 'deny' }
+  })
 
   mainWindow.on('closed', () => {
     mainWindow = null
   })
 }
 
-// 用户相关 IPC
-ipcMain.handle('db:getUsers', () => {
-  const users = store.get('users') || []
-  console.log('[db:getUsers] 返回用户列表:', users)
-  return users
+// ---------- 单实例锁：双开会同时写同一个数据库文件，必须阻止 ----------
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  app.whenReady().then(() => {
+    initDatabase(app.getPath('userData'))
+    createWindow()
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('will-quit', () => {
+    closeDatabase()
+  })
+}
+
+// ---------- IPC：细粒度数据操作（不再全量读写） ----------
+
+ipcMain.handle('auth:register', (_e, username: unknown, password: unknown) => {
+  if (typeof username !== 'string' || typeof password !== 'string') return { ok: false, error: 'invalid' }
+  const name = username.trim()
+  if (name.length < 3 || name.length > 30) return { ok: false, error: 'invalid' }
+  if (password.length < 6 || password.length > 100) return { ok: false, error: 'invalid' }
+  const result = registerUser(name, password)
+  log('register', name, result.ok)
+  return result
 })
 
-ipcMain.handle('db:getUserByUsername', (_event, username: string) => {
-  const users = store.get('users') || []
-  const user = users.find((u: User) => u.username === username) || null
-  console.log('[db:getUserByUsername] 查找用户:', username, '找到:', user)
+ipcMain.handle('auth:login', (_e, username: unknown, password: unknown) => {
+  if (typeof username !== 'string' || typeof password !== 'string') return null
+  const user = verifyLogin(username.trim(), password)
+  log('login', username, user ? 'ok' : 'failed')
   return user
 })
 
-ipcMain.handle('db:addUser', (_event, user: User) => {
-  console.log('[db:addUser] 添加用户:', user)
-  const users = store.get('users') || []
-  users.push(user)
-  store.set('users', users)
-  console.log('[db:addUser] 保存后的用户列表:', store.get('users'))
-  return true
+ipcMain.handle('auth:deleteUser', (_e, userId: unknown, password: unknown) => {
+  if (typeof userId !== 'string' || typeof password !== 'string') return false
+  return deleteUser(userId, password)
 })
 
-// 删除用户及其所有数据
-ipcMain.handle('db:deleteUser', (_event, userId: string) => {
-  console.log('[db:deleteUser] 删除用户:', userId)
-  const users = store.get('users') || []
-  const habits = store.get('habits') || []
-  const records = store.get('checkinRecords') || []
+// ---------- 记住密码（safeStorage / Windows DPAPI 加密，不落明文） ----------
 
-  store.set('users', users.filter((u: User) => u.id !== userId))
-  store.set('habits', habits.filter((h: Habit) => h.userId !== userId))
-  store.set('checkinRecords', records.filter((r: CheckinRecord) => r.userId !== userId))
+function rememberedCredentialPath(): string {
+  return path.join(app.getPath('userData'), 'remembered-credential.json')
+}
 
-  console.log('[db:deleteUser] 删除完成，剩余用户数:', (store.get('users') || []).length)
-  return true
-})
-
-// 习惯相关 IPC
-ipcMain.handle('db:getHabits', (_event, userId?: string) => {
-  const habits = store.get('habits') || []
-  const filtered = userId ? habits.filter((h: Habit) => h.userId === userId) : habits
-  console.log('[db:getHabits] 用户ID:', userId, '返回习惯:', filtered)
-  return filtered
-})
-
-ipcMain.handle('db:setHabits', (_event, userId: string, habits: Habit[]) => {
-  console.log('[db:setHabits] 保存用户', userId, '的习惯:', habits)
-  const allHabits = store.get('habits') || []
-  const otherHabits = allHabits.filter((h: Habit) => h.userId !== userId)
-  const newHabits = [...otherHabits, ...habits]
-  store.set('habits', newHabits)
-  console.log('[db:setHabits] 保存后的所有习惯:', store.get('habits'))
-  return true
-})
-
-// 打卡记录相关 IPC
-ipcMain.handle('db:getCheckinRecords', (_event, userId?: string) => {
-  const records = store.get('checkinRecords') || []
-  const filtered = userId ? records.filter((r: CheckinRecord) => r.userId === userId) : records
-  console.log('[db:getCheckinRecords] 用户ID:', userId, '返回记录:', filtered)
-  return filtered
-})
-
-ipcMain.handle('db:setCheckinRecords', (_event, userId: string, records: CheckinRecord[]) => {
-  console.log('[db:setCheckinRecords] 保存用户', userId, '的打卡记录:', records)
-  const allRecords = store.get('checkinRecords') || []
-  const otherRecords = allRecords.filter((r: CheckinRecord) => r.userId !== userId)
-  const newRecords = [...otherRecords, ...records]
-  store.set('checkinRecords', newRecords)
-  console.log('[db:setCheckinRecords] 保存后的所有记录:', store.get('checkinRecords'))
-  return true
-})
-
-app.on('ready', createWindow)
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit()
+ipcMain.handle('auth:saveRemembered', (_e, username: unknown, password: unknown) => {
+  if (typeof username !== 'string' || typeof password !== 'string') return false
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return false
+    fs.writeFileSync(
+      rememberedCredentialPath(),
+      JSON.stringify({
+        username,
+        password: safeStorage.encryptString(password).toString('base64')
+      }),
+      'utf-8'
+    )
+    return true
+  } catch (e) {
+    console.error('[main] 保存记住的密码失败:', e)
+    return false
   }
 })
 
-app.on('activate', () => {
-  if (mainWindow === null) {
-    createWindow()
+ipcMain.handle('auth:getRemembered', () => {
+  try {
+    const file = rememberedCredentialPath()
+    if (!fs.existsSync(file)) return null
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8')) as {
+      username?: string
+      password?: string
+    }
+    if (typeof data.username !== 'string' || typeof data.password !== 'string') return null
+    if (!safeStorage.isEncryptionAvailable()) return null
+    return {
+      username: data.username,
+      password: safeStorage.decryptString(Buffer.from(data.password, 'base64'))
+    }
+  } catch {
+    // 解密失败（如系统凭据变化）视同没有记住的密码
+    return null
+  }
+})
+
+ipcMain.handle('auth:clearRemembered', () => {
+  try {
+    const file = rememberedCredentialPath()
+    if (fs.existsSync(file)) fs.rmSync(file)
+    return true
+  } catch {
+    return false
+  }
+})
+
+ipcMain.handle('data:getHabits', (_e, userId: unknown) => {
+  if (typeof userId !== 'string') return []
+  return getHabits(userId)
+})
+
+ipcMain.handle('data:upsertHabit', (_e, habit: unknown) => {
+  const h = habit as Habit
+  if (!upsertHabit(h)) return false
+  log('upsertHabit', h?.id)
+  return true
+})
+
+ipcMain.handle('data:deleteHabit', (_e, habitId: unknown) => {
+  if (typeof habitId !== 'string') return false
+  return deleteHabitCascade(habitId)
+})
+
+ipcMain.handle('data:getCheckinRecords', (_e, userId: unknown) => {
+  if (typeof userId !== 'string') return []
+  return getCheckinRecords(userId)
+})
+
+ipcMain.handle('data:addCheckin', (_e, record: unknown) => {
+  const r = record as CheckinRecord
+  if (!addCheckin(r)) return false
+  log('addCheckin', r?.habitId, r?.date)
+  return true
+})
+
+ipcMain.handle('data:removeCheckin', (_e, habitId: unknown, date: unknown) => {
+  if (typeof habitId !== 'string' || typeof date !== 'string') return false
+  return removeCheckin(habitId, date)
+})
+
+ipcMain.handle('data:export', async () => {
+  const now = new Date()
+  const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
+  const { canceled, filePath } = await dialog.showSaveDialog({
+    title: '导出 HabitEase 备份',
+    defaultPath: `habitease-backup-${stamp}.json`,
+    filters: [{ name: 'JSON 备份', extensions: ['json'] }]
+  })
+  if (canceled || !filePath) return null
+  try {
+    fs.writeFileSync(filePath, JSON.stringify(exportAll(), null, 2), 'utf-8')
+    return { filePath }
+  } catch (e) {
+    console.error('[main] 导出失败:', e)
+    return null
+  }
+})
+
+ipcMain.handle('data:import', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog({
+    title: '导入 HabitEase 备份（将覆盖当前全部数据）',
+    filters: [{ name: 'JSON 备份', extensions: ['json'] }],
+    properties: ['openFile']
+  })
+  if (canceled || filePaths.length === 0) return { ok: false, error: 'cancelled' }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePaths[0], 'utf-8'))
+    return replaceAll(parsed)
+  } catch {
+    return { ok: false, error: 'invalid' }
   }
 })

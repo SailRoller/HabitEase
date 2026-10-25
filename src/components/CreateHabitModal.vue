@@ -8,7 +8,8 @@
       <div class="modal-body">
         <div class="form-group">
           <label>习惯名称</label>
-          <input v-model="form.name" type="text" placeholder="例如：每天阅读30分钟" />
+          <input v-model="form.name" type="text" placeholder="例如：每天阅读30分钟" maxlength="50" @input="nameError = ''" />
+          <div v-if="nameError" class="name-error">{{ nameError }}</div>
         </div>
         <div class="form-group">
           <label>图标</label>
@@ -48,7 +49,7 @@
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import type { Habit } from '@/types'
+import type { Habit, HabitPayload } from '@/types'
 
 interface Props {
   visible: boolean
@@ -58,7 +59,7 @@ interface Props {
 const props = defineProps<Props>()
 const emit = defineEmits<{
   (e: 'close'): void
-  (e: 'save', habit: Partial<Habit>): void
+  (e: 'save', habit: HabitPayload & { id?: string }): void
 }>()
 
 const editMode = ref(false)
@@ -67,36 +68,47 @@ const form = ref({
   icon: '📖',
   color: '#4CAF50'
 })
+const nameError = ref('')
 
 const iconOptions = ['📖', '🏃', '💧', '🧘', '✍️', '🎨', '🎯', '💪', '☕', '📝']
 const colorOptions = ['#4CAF50', '#2196F3', '#9C27B0', '#FF9800', '#F44336', '#00BCD4']
 
-watch(() => props.visible, (val) => {
-  if (val && props.habit) {
-    editMode.value = true
-    form.value = {
-      name: props.habit.name,
-      icon: props.habit.icon,
-      color: props.habit.color
+watch(
+  () => props.visible,
+  val => {
+    if (val && props.habit) {
+      editMode.value = true
+      form.value = {
+        name: props.habit.name,
+        icon: props.habit.icon,
+        color: props.habit.color
+      }
+    } else if (val) {
+      editMode.value = false
+      form.value = {
+        name: '',
+        icon: '📖',
+        color: '#4CAF50'
+      }
     }
-  } else if (val) {
-    editMode.value = false
-    form.value = {
-      name: '',
-      icon: '📖',
-      color: '#4CAF50'
-    }
+    nameError.value = ''
   }
-})
+)
 
 const handleClose = () => {
   emit('close')
 }
 
 const handleSave = () => {
-  if (!form.value.name.trim()) return
+  const name = form.value.name.trim()
+  if (!name) {
+    nameError.value = '请输入习惯名称'
+    return
+  }
   emit('save', {
-    ...form.value,
+    name,
+    icon: form.value.icon,
+    color: form.value.color,
     id: props.habit?.id
   })
 }
@@ -178,6 +190,12 @@ const handleSave = () => {
 .form-group input:focus {
   outline: none;
   border-color: #4CAF50;
+}
+
+.name-error {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #c62828;
 }
 
 .icon-picker, .color-picker {

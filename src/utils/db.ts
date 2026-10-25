@@ -1,120 +1,176 @@
-import type { User, Habit, CheckinRecord } from '../types'
+import type { User, Habit, CheckinRecord, CheckinType } from '@/types'
 
-// 检测是否在 Electron 环境中
-const isElectron = typeof window !== 'undefined' && window.electronAPI
+/**
+ * 渲染进程数据门面。
+ * Electron 环境走 IPC（SQLite，主进程）；纯浏览器 `npm run dev` 时回退到
+ * localStorage（仅供开发调试，密码明文存储，不用于打包应用）。
+ */
 
-// 浏览器回退存储 (用于开发模式)
-const browserStorage = {
-  getData: () => {
+export interface RegisterResult {
+  ok: boolean
+  error?: 'duplicate' | 'invalid'
+}
+
+export interface ImportResult {
+  ok: boolean
+  error?: string
+  userIds?: string[]
+}
+
+export interface RememberedCredential {
+  username: string
+  password: string
+}
+
+const isElectron = typeof window !== 'undefined' && !!window.electronAPI
+
+// ---------- 浏览器回退：记住密码直接存 localStorage（仅开发调试用） ----------
+const DEV_CRED_KEY = 'habitease_dev_remembered'
+
+// ---------- 浏览器回退实现 ----------
+
+interface DevDB {
+  users: Array<User & { password: string }>
+  habits: Habit[]
+  checkinRecords: CheckinRecord[]
+}
+
+const DEV_KEY = 'habitease_dev_db'
+
+function devRead(): DevDB {
+  try {
+    const raw = localStorage.getItem(DEV_KEY)
+    if (raw) {
+      const d = JSON.parse(raw)
+      if (d && Array.isArray(d.users)) return d as DevDB
+    }
+  } catch {
+    // 损坏数据当作空库
+  }
+  return { users: [], habits: [], checkinRecords: [] }
+}
+
+function devWrite(d: DevDB) {
+  localStorage.setItem(DEV_KEY, JSON.stringify(d))
+}
+
+export const db = {
+  async register(username: string, password: string): Promise<RegisterResult> {
+    if (isElectron) return window.electronAPI.register(username, password)
+    const name = username.trim()
+    if (name.length < 3 || password.length < 6) return { ok: false, error: 'invalid' }
+    const d = devRead()
+    if (d.users.some(u => u.username === name)) return { ok: false, error: 'duplicate' }
+    d.users.push({
+      id: crypto.randomUUID(),
+      username: name,
+      password,
+      createdAt: new Date().toISOString()
+    })
+    devWrite(d)
+    return { ok: true }
+  },
+
+  async login(username: string, password: string): Promise<User | null> {
+    if (isElectron) return window.electronAPI.login(username, password)
+    const u = devRead().users.find(x => x.username === username.trim())
+    if (!u || u.password !== password) return null
+    return { id: u.id, username: u.username, createdAt: u.createdAt }
+  },
+
+  async deleteUser(userId: string, password: string): Promise<boolean> {
+    if (isElectron) return window.electronAPI.deleteUser(userId, password)
+    const d = devRead()
+    const u = d.users.find(x => x.id === userId)
+    if (!u || u.password !== password) return false
+    d.users = d.users.filter(x => x.id !== userId)
+    d.habits = d.habits.filter(h => h.userId !== userId)
+    d.checkinRecords = d.checkinRecords.filter(r => r.userId !== userId)
+    devWrite(d)
+    return true
+  },
+
+  async saveRemembered(username: string, password: string): Promise<boolean> {
+    if (isElectron) return window.electronAPI.saveRemembered(username, password)
+    localStorage.setItem(DEV_CRED_KEY, JSON.stringify({ username, password }))
+    return true
+  },
+
+  async getRemembered(): Promise<RememberedCredential | null> {
+    if (isElectron) return window.electronAPI.getRemembered()
     try {
-      const data = localStorage.getItem('habitease_db')
-      return data ? JSON.parse(data) : { users: [], habits: [], checkinRecords: [] }
-    } catch (e) {
-      return { users: [], habits: [], checkinRecords: [] }
+      const raw = localStorage.getItem(DEV_CRED_KEY)
+      if (!raw) return null
+      const cred = JSON.parse(raw)
+      if (typeof cred?.username === 'string' && typeof cred?.password === 'string') return cred
+      return null
+    } catch {
+      return null
     }
   },
-  setData: (data: any) => {
-    try {
-      localStorage.setItem('habitease_db', JSON.stringify(data))
-    } catch (e) {
-      console.error('Failed to save to localStorage:', e)
-    }
+
+  async clearRemembered(): Promise<boolean> {
+    if (isElectron) return window.electronAPI.clearRemembered()
+    localStorage.removeItem(DEV_CRED_KEY)
+    return true
+  },
+
+  async getHabits(userId: string): Promise<Habit[]> {
+    if (isElectron) return window.electronAPI.getHabits(userId)
+    return devRead().habits.filter(h => h.userId === userId)
+  },
+
+  async upsertHabit(habit: Habit): Promise<boolean> {
+    if (isElectron) return window.electronAPI.upsertHabit(habit)
+    const d = devRead()
+    const index = d.habits.findIndex(h => h.id === habit.id)
+    if (index === -1) d.habits.push(habit)
+    else d.habits[index] = habit
+    devWrite(d)
+    return true
+  },
+
+  async deleteHabit(habitId: string): Promise<boolean> {
+    if (isElectron) return window.electronAPI.deleteHabit(habitId)
+    const d = devRead()
+    d.habits = d.habits.filter(h => h.id !== habitId)
+    d.checkinRecords = d.checkinRecords.filter(r => r.habitId !== habitId)
+    devWrite(d)
+    return true
+  },
+
+  async getCheckinRecords(userId: string): Promise<CheckinRecord[]> {
+    if (isElectron) return window.electronAPI.getCheckinRecords(userId)
+    return devRead().checkinRecords.filter(r => r.userId === userId)
+  },
+
+  async addCheckin(record: CheckinRecord): Promise<boolean> {
+    if (isElectron) return window.electronAPI.addCheckin(record)
+    const d = devRead()
+    d.checkinRecords = d.checkinRecords.filter(r => !(r.habitId === record.habitId && r.date === record.date))
+    d.checkinRecords.push(record)
+    devWrite(d)
+    return true
+  },
+
+  async removeCheckin(habitId: string, date: string): Promise<boolean> {
+    if (isElectron) return window.electronAPI.removeCheckin(habitId, date)
+    const d = devRead()
+    const before = d.checkinRecords.length
+    d.checkinRecords = d.checkinRecords.filter(r => !(r.habitId === habitId && r.date === date))
+    devWrite(d)
+    return d.checkinRecords.length < before
+  },
+
+  async exportData(): Promise<{ filePath: string } | null> {
+    if (isElectron) return window.electronAPI.exportData()
+    return null // 浏览器环境不支持文件导出
+  },
+
+  async importData(): Promise<ImportResult> {
+    if (isElectron) return window.electronAPI.importData()
+    return { ok: false, error: 'unsupported' }
   }
 }
 
-export class Database {
-  async init() {
-    // 数据库初始化
-  }
-
-  // 用户相关
-  async getUsers(): Promise<User[]> {
-    if (isElectron) {
-      return window.electronAPI.getUsers()
-    }
-    return browserStorage.getData().users
-  }
-
-  async getUserByUsername(username: string): Promise<User | null> {
-    if (isElectron) {
-      return window.electronAPI.getUserByUsername(username)
-    }
-    const users = browserStorage.getData().users
-    return users.find((u: User) => u.username === username) || null
-  }
-
-  async addUser(user: User): Promise<void> {
-    if (isElectron) {
-      await window.electronAPI.addUser(user)
-    } else {
-      const data = browserStorage.getData()
-      data.users.push(user)
-      browserStorage.setData(data)
-    }
-  }
-
-  async deleteUser(userId: string): Promise<void> {
-    if (isElectron) {
-      await window.electronAPI.deleteUser(userId)
-    } else {
-      const data = browserStorage.getData()
-      data.users = data.users.filter((u: User) => u.id !== userId)
-      data.habits = data.habits.filter((h: Habit) => h.userId !== userId)
-      data.checkinRecords = data.checkinRecords.filter((r: CheckinRecord) => r.userId !== userId)
-      browserStorage.setData(data)
-    }
-  }
-
-  // 习惯相关
-  async getHabits(userId?: string): Promise<Habit[]> {
-    console.log('[db:getHabits] 前端调用，用户ID:', userId)
-    if (isElectron) {
-      const result = await window.electronAPI.getHabits(userId)
-      console.log('[db:getHabits] 从 Electron 获取到:', result)
-      return result
-    }
-    const habits = browserStorage.getData().habits
-    if (!userId) return habits
-    return habits.filter((h: Habit) => h.userId === userId)
-  }
-
-  async setHabits(userId: string, habits: Habit[]): Promise<void> {
-    console.log('[db:setHabits] 前端调用，用户ID:', userId, '保存习惯:', habits)
-    if (isElectron) {
-      // 确保我们传的是纯对象，不是 Proxy
-      const plainHabits = JSON.parse(JSON.stringify(habits))
-      await window.electronAPI.setHabits(userId, plainHabits)
-      console.log('[db:setHabits] Electron 保存成功')
-    } else {
-      const data = browserStorage.getData()
-      const otherHabits = data.habits.filter((h: Habit) => h.userId !== userId)
-      data.habits = [...otherHabits, ...habits]
-      browserStorage.setData(data)
-    }
-  }
-
-  // 打卡记录相关
-  async getCheckinRecords(userId?: string): Promise<CheckinRecord[]> {
-    if (isElectron) {
-      return window.electronAPI.getCheckinRecords(userId)
-    }
-    const records = browserStorage.getData().checkinRecords
-    if (!userId) return records
-    return records.filter((r: CheckinRecord) => r.userId === userId)
-  }
-
-  async setCheckinRecords(userId: string, records: CheckinRecord[]): Promise<void> {
-    if (isElectron) {
-      // 确保我们传的是纯对象，不是 Proxy
-      const plainRecords = JSON.parse(JSON.stringify(records))
-      await window.electronAPI.setCheckinRecords(userId, plainRecords)
-    } else {
-      const data = browserStorage.getData()
-      const otherRecords = data.checkinRecords.filter((r: CheckinRecord) => r.userId !== userId)
-      data.checkinRecords = [...otherRecords, ...records]
-      browserStorage.setData(data)
-    }
-  }
-}
-
-export const db = new Database()
+export type { CheckinType }

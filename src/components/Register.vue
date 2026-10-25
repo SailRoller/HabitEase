@@ -113,27 +113,33 @@ const success = ref(false)
 
 const handleRegister = async () => {
   error.value = ''
-  
+
   // 验证密码
   if (password.value !== confirmPassword.value) {
     error.value = '两次输入的密码不一致'
     return
   }
 
+  const name = username.value.trim()
+  if (name.length < 3) {
+    error.value = '用户名至少 3 个字符'
+    return
+  }
+
   loading.value = true
-  
-  const result = await authStore.register(username.value, password.value)
-  
+
+  const result = await authStore.register(name, password.value)
+
   loading.value = false
-  
-  if (result) {
+
+  if (result.ok) {
     success.value = true
     // 延迟后跳转到登录
     setTimeout(() => {
       emit('switchToLogin')
     }, 1500)
   } else {
-    error.value = '用户名已存在，请更换一个用户名'
+    error.value = result.error === 'duplicate' ? '用户名已存在，请更换一个用户名' : '用户名至少 3 位，密码至少 6 位'
   }
 }
 </script>

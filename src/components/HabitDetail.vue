@@ -23,15 +23,15 @@
 
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-value">{{ currentStreak }}</div>
+        <div class="stat-value">{{ streakValue }}</div>
         <div class="stat-label">当前连续</div>
       </div>
       <div class="stat-card">
-        <div class="stat-value">{{ maxStreak }}</div>
+        <div class="stat-value">{{ maxStreakValue }}</div>
         <div class="stat-label">最高连续</div>
       </div>
       <div class="stat-card">
-        <div class="stat-value">{{ monthlyRate }}%</div>
+        <div class="stat-value">{{ monthlyRateValue }}%</div>
         <div class="stat-label">本月完成率</div>
       </div>
       <div class="stat-card">
@@ -51,28 +51,34 @@
         <span v-for="day in weekdays" :key="day">{{ day }}</span>
       </div>
       <div class="calendar-days">
-        <div 
-          v-for="day in calendarDays" :key="day.date"
+        <div
+          v-for="day in calendarDays"
+          :key="day.date"
           class="calendar-day"
-          :class="{ 
+          :class="{
             'other-month': !day.isCurrentMonth,
             'checked': day.isChecked,
             'today': day.isToday,
-            'makeup': day.isMakeup
+            'makeup': day.isMakeup,
+            'future': day.isFuture
           }"
           @click="handleDayClick(day)"
         >
           {{ day.day }}
         </div>
       </div>
+      <p class="calendar-hint">💡 可以点击过去 7 天内的日期补打卡</p>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed } from 'vue'
 import type { Habit } from '@/types'
 import { useHabitStore } from '@/stores/habit'
+import { useToday } from '@/composables/useToday'
+import { toLocalDateStr, dayNumber } from '@/utils/date'
+import { currentStreak, maxStreak, monthlyRate } from '@/utils/stats'
 
 interface Props {
   habit: Habit
@@ -88,141 +94,100 @@ const emit = defineEmits<{
 const habitStore = useHabitStore()
 const currentMonth = ref(new Date())
 const weekdays = ['日', '一', '二', '三', '四', '五', '六']
+const today = useToday()
 
-const today = new Date().toISOString().split('T')[0]
+const dates = computed(() => habitStore.getCheckinDateSet(props.habit.id))
+const isChecked = computed(() => habitStore.hasCheckin(props.habit.id, today.value))
 
-const isChecked = computed(() => {
-  return habitStore.hasCheckedInToday(props.habit.id, today)
-})
+const streakValue = computed(() => currentStreak(dates.value, today.value))
+const maxStreakValue = computed(() => maxStreak(dates.value))
+const monthlyRateValue = computed(() => monthlyRate(dates.value, new Date().getFullYear(), new Date().getMonth()))
+const totalDays = computed(() => dates.value.size)
 
 const currentMonthLabel = computed(() => {
   return `${currentMonth.value.getFullYear()}年${currentMonth.value.getMonth() + 1}月`
 })
 
-const calendarDays = computed(() => {
+interface CalendarCell {
+  date: string
+  day: number
+  isCurrentMonth: boolean
+  isToday: boolean
+  isChecked: boolean
+  isMakeup: boolean
+  isFuture: boolean
+}
+
+const calendarDays = computed<CalendarCell[]>(() => {
   const year = currentMonth.value.getFullYear()
   const month = currentMonth.value.getMonth()
-  
-  const days: any[] = []
+
+  const days: CalendarCell[] = []
   const firstDay = new Date(year, month, 1)
   const lastDay = new Date(year, month + 1, 0)
-  
-  // 添加上月剩余天数
-  for (let i = 0; i < firstDay.getDay(); i++) {
-    const day = new Date(year, month, -i)
-    days.unshift({
-      date: day.toISOString().split('T')[0],
-      day: day.getDate(),
-      isCurrentMonth: false,
-      isToday: false,
-      isChecked: false,
-      isMakeup: false
-    })
+  const todayStr = today.value
+
+  // 上月补位（本地日期，不用 toISOString 避免 UTC 偏移）
+  for (let d = 1 - firstDay.getDay(); d <= 0; d++) {
+    const date = new Date(year, month, d)
+    days.push(makeCell(date, false, todayStr))
   }
-  
-  // 添加本月天数
-  for (let i = 1; i <= lastDay.getDate(); i++) {
-    const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(i).padStart(2, '0')}`
-    const checkin = habitStore.getCheckinRecords(props.habit.id).find(r => r.date === dateStr)
-    days.push({
-      date: dateStr,
-      day: i,
-      isCurrentMonth: true,
-      isToday: dateStr === today,
-      isChecked: !!checkin,
-      isMakeup: checkin?.type === 'makeup'
-    })
+
+  // 本月每一天
+  for (let d = 1; d <= lastDay.getDate(); d++) {
+    const date = new Date(year, month, d)
+    days.push(makeCell(date, true, todayStr))
   }
-  
-  // 添加下月天数
+
+  // 下月补位，凑满 6 行
   const remaining = 42 - days.length
-  for (let i = 1; i <= remaining; i++) {
-    const day = new Date(year, month + 1, i)
-    days.push({
-      date: day.toISOString().split('T')[0],
-      day: day.getDate(),
-      isCurrentMonth: false,
-      isToday: false,
-      isChecked: false,
-      isMakeup: false
-    })
+  for (let d = 1; d <= remaining; d++) {
+    const date = new Date(year, month + 1, d)
+    days.push(makeCell(date, false, todayStr))
   }
-  
+
   return days
 })
 
-const currentStreak = computed(() => {
-  let streak = 0
-  let checkDate = new Date()
-  
-  while (true) {
-    const dateStr = checkDate.toISOString().split('T')[0]
-    if (habitStore.hasCheckedInToday(props.habit.id, dateStr)) {
-      streak++
-      checkDate.setDate(checkDate.getDate() - 1)
-    } else {
-      break
-    }
+function makeCell(date: Date, isCurrentMonth: boolean, todayStr: string): CalendarCell {
+  const dateStr = toLocalDateStr(date)
+  const record = habitStore.getCheckinRecord(props.habit.id, dateStr)
+  return {
+    date: dateStr,
+    day: date.getDate(),
+    isCurrentMonth,
+    isToday: dateStr === todayStr,
+    isChecked: !!record,
+    isMakeup: record?.type === 'makeup',
+    isFuture: dateStr > todayStr
   }
-  return streak
-})
-
-const maxStreak = computed(() => {
-  let max = 0
-  let current = 0
-  const checkins = habitStore.getCheckinRecords(props.habit.id)
-  const dates = checkins.map(c => c.date).sort()
-  
-  // 简化的最高连续计算
-  for (let i = 0; i < dates.length; i++) {
-    if (i === 0) {
-      current = 1
-      max = 1
-    } else {
-      const prev = new Date(dates[i - 1])
-      const curr = new Date(dates[i])
-      const diff = (curr.getTime() - prev.getTime()) / (1000 * 60 * 60 * 24)
-      if (diff === 1) {
-        current++
-        if (current > max) max = current
-      } else {
-        current = 1
-      }
-    }
-  }
-  return max
-})
-
-const monthlyRate = computed(() => {
-  const now = new Date()
-  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
-  let count = 0
-  
-  for (let i = 1; i <= daysInMonth; i++) {
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(i).padStart(2, '0')}`
-    if (habitStore.hasCheckedInToday(props.habit.id, dateStr)) count++
-  }
-  
-  return Math.round((count / daysInMonth) * 100)
-})
-
-const totalDays = computed(() => {
-  return habitStore.getCheckinRecords(props.habit.id).length
-})
+}
 
 const toggleCheckin = async () => {
-  if (!isChecked.value) {
-    // 添加打卡
-    await habitStore.addCheckin({
-      id: Date.now().toString(),
-      habitId: props.habit.id,
-      date: today,
-      type: 'normal',
-      timestamp: new Date().toISOString()
-    })
+  if (isChecked.value) {
+    await habitStore.removeCheckin(props.habit.id, today.value)
   } else {
-    // 取消打卡
-    await habitStore.removeCheckin(props.habit.id, today)
+    await habitStore.addCheckin(props.habit.id, today.value, 'normal')
+  }
+}
+
+const handleDayClick = async (day: CalendarCell) => {
+  if (!day.isCurrentMonth || day.isFuture) return
+
+  if (day.isChecked) {
+    await habitStore.removeCheckin(props.habit.id, day.date)
+    return
+  }
+
+  // 今天点击日历 = 正常打卡，与顶部按钮一致；只有过去 7 天内才算补卡
+  if (day.date === today.value) {
+    await habitStore.addCheckin(props.habit.id, day.date, 'normal')
+    return
+  }
+
+  const daysDiff = dayNumber(today.value) - dayNumber(day.date)
+  if (daysDiff >= 1 && daysDiff <= 7) {
+    await habitStore.addCheckin(props.habit.id, day.date, 'makeup')
   }
 }
 
@@ -232,30 +197,6 @@ const prevMonth = () => {
 
 const nextMonth = () => {
   currentMonth.value = new Date(currentMonth.value.getFullYear(), currentMonth.value.getMonth() + 1)
-}
-
-const handleDayClick = async (day: any) => {
-  if (day.isCurrentMonth) {
-    if (day.isChecked) {
-      // 取消打卡
-      await habitStore.removeCheckin(props.habit.id, day.date)
-    } else {
-      // 只对今天或过去7天内的日期可以补打卡
-      if (day.date <= today) {
-        const diff = (new Date(today).getTime() - new Date(day.date).getTime())
-        const daysDiff = Math.floor(diff / (1000 * 60 * 60 * 24))
-        if (daysDiff <= 7) {
-          await habitStore.addCheckin({
-            id: Date.now().toString(),
-            habitId: props.habit.id,
-            date: day.date,
-            type: 'makeup',
-            timestamp: new Date().toISOString()
-          })
-        }
-      }
-    }
-  }
 }
 
 const handleBack = () => emit('back')
@@ -299,6 +240,7 @@ const handleDelete = async () => {
   display: flex;
   align-items: center;
   gap: 16px;
+  min-width: 0;
 }
 
 .habit-icon-large {
@@ -310,11 +252,13 @@ const handleDelete = async () => {
   justify-content: center;
   font-size: 32px;
   color: white;
+  flex-shrink: 0;
 }
 
 .habit-header-info h1 {
   margin: 0;
   font-size: 24px;
+  overflow-wrap: break-word;
 }
 
 .header-actions {
@@ -348,7 +292,7 @@ const handleDelete = async () => {
   font-size: 20px;
   font-weight: 600;
   cursor: pointer;
-  background: #4CAF50;
+  background: #4caf50;
   color: white;
   transition: all 0.2s;
 }
@@ -358,7 +302,7 @@ const handleDelete = async () => {
 }
 
 .checkin-btn.checked {
-  background: #8BC34A;
+  background: #8bc34a;
 }
 
 .stats-grid {
@@ -378,7 +322,7 @@ const handleDelete = async () => {
 .stat-value {
   font-size: 32px;
   font-weight: 700;
-  color: #4CAF50;
+  color: #4caf50;
 }
 
 .stat-label {
@@ -460,14 +404,25 @@ const handleDelete = async () => {
   background: #f1f3f5;
 }
 
+.calendar-day.future {
+  color: #ced4da;
+  background: #fbfbfc;
+  cursor: not-allowed;
+}
+
+.calendar-day.future:hover {
+  transform: none;
+  background: #fbfbfc;
+}
+
 .calendar-day.checked {
-  background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%);
+  background: linear-gradient(135deg, #4caf50 0%, #45a049 100%);
   color: white;
   box-shadow: 0 4px 12px rgba(76, 175, 80, 0.3);
 }
 
 .calendar-day.makeup {
-  background: linear-gradient(135deg, #FF9800 0%, #f57c00 100%);
+  background: linear-gradient(135deg, #ff9800 0%, #f57c00 100%);
   color: white;
   box-shadow: 0 4px 12px rgba(255, 152, 0, 0.3);
 }
@@ -480,5 +435,12 @@ const handleDelete = async () => {
 
 .calendar-day.today:hover {
   background: #e8efff;
+}
+
+.calendar-hint {
+  margin: 16px 0 0;
+  font-size: 13px;
+  color: #999;
+  text-align: center;
 }
 </style>

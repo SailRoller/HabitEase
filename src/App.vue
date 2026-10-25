@@ -1,15 +1,14 @@
 <template>
   <div class="app">
+    <!-- 启动初始化中 -->
+    <div v-if="!authStore.isInitialized" class="boot-screen">
+      <div class="boot-spinner"></div>
+    </div>
+
     <!-- 未登录时显示登录/注册 -->
-    <div v-if="!authStore.isLoggedIn">
-      <Login 
-        v-if="showLogin"
-        @switch-to-register="showLogin = false"
-      />
-      <Register 
-        v-else
-        @switch-to-login="showLogin = true"
-      />
+    <div v-else-if="!authStore.isLoggedIn">
+      <Login v-if="showLogin" @switch-to-register="showLogin = false" />
+      <Register v-else @switch-to-login="showLogin = true" />
     </div>
 
     <!-- 已登录时显示主页面 -->
@@ -28,6 +27,15 @@
               </div>
               <transition name="dropdown">
                 <div v-if="showUserMenu" class="user-dropdown">
+                  <button class="dropdown-item" @click="handleExport">
+                    <span class="dropdown-icon">💾</span>
+                    导出数据备份
+                  </button>
+                  <button class="dropdown-item" @click="handleImport">
+                    <span class="dropdown-icon">📂</span>
+                    导入数据备份
+                  </button>
+                  <div class="dropdown-divider"></div>
                   <button class="dropdown-item" @click="handleLogout">
                     <span class="dropdown-icon">🚪</span>
                     退出登录
@@ -47,19 +55,19 @@
         </div>
 
         <main class="main-content">
-          <div v-if="habits.length === 0" class="empty-state">
+          <!-- 数据加载中（避免闪现「还没有习惯」的空状态） -->
+          <div v-if="!habitStore.isLoaded" class="empty-state">
+            <div class="boot-spinner dark"></div>
+          </div>
+
+          <div v-else-if="habits.length === 0" class="empty-state">
             <div class="empty-icon">📝</div>
             <h2>还没有习惯</h2>
             <p>点击下方按钮创建你的第一个习惯</p>
           </div>
 
           <div v-else class="habits-list">
-            <HabitCard 
-              v-for="habit in habits" 
-              :key="habit.id" 
-              :habit="habit"
-              @click="handleHabitClick"
-            />
+            <HabitCard v-for="habit in habits" :key="habit.id" :habit="habit" @click="handleHabitClick" />
           </div>
         </main>
 
@@ -69,30 +77,23 @@
         </button>
       </div>
 
-      <!-- 详情页面 -->
-      <HabitDetail 
+      <!-- 详情页面（按 id 实时解析，编辑后标题立即更新） -->
+      <HabitDetail
         v-else
         :habit="selectedHabit"
-        @back="selectedHabit = null"
+        @back="selectedHabitId = null"
         @edit="handleEditHabit"
         @delete="handleDeleteHabit"
       />
 
       <!-- 创建/编辑习惯弹窗 -->
-      <CreateHabitModal 
-        :visible="showCreateModal" 
-        :habit="editingHabit"
-        @close="closeModal"
-        @save="handleSaveHabit"
-      />
+      <CreateHabitModal :visible="showCreateModal" :habit="editingHabit" @close="closeModal" @save="handleSaveHabit" />
 
       <!-- 注销账号弹窗 -->
-      <DeleteAccountModal 
-        :visible="showDeleteModal"
-        @close="showDeleteModal = false"
-        @deleted="handleAccountDeleted"
-      />
+      <DeleteAccountModal :visible="showDeleteModal" @close="showDeleteModal = false" @deleted="handleAccountDeleted" />
     </template>
+
+    <Toast />
   </div>
 </template>
 
@@ -100,13 +101,17 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useHabitStore } from './stores/habit'
 import { useAuthStore } from './stores/auth'
+import { db } from './utils/db'
+import { useToday } from './composables/useToday'
+import { showToast } from './utils/toast'
 import HabitCard from './components/HabitCard.vue'
 import CreateHabitModal from './components/CreateHabitModal.vue'
 import HabitDetail from './components/HabitDetail.vue'
 import DeleteAccountModal from './components/DeleteAccountModal.vue'
 import Login from './components/Login.vue'
 import Register from './components/Register.vue'
-import type { Habit } from './types'
+import Toast from './components/Toast.vue'
+import type { Habit, HabitPayload } from './types'
 
 const habitStore = useHabitStore()
 const authStore = useAuthStore()
@@ -115,31 +120,36 @@ const showLogin = ref(true)
 const showCreateModal = ref(false)
 const showDeleteModal = ref(false)
 const showUserMenu = ref(false)
-const selectedHabit = ref<Habit | null>(null)
+const selectedHabitId = ref<string | null>(null)
 const editingHabit = ref<Habit | undefined>()
 
-const today = new Date().toISOString().split('T')[0]
+// 共享的「今天」，跨天后自动刷新
+const today = useToday()
 
 const todayLabel = computed(() => {
-  const now = new Date()
-  const options: Intl.DateTimeFormatOptions = { 
-    year: 'numeric', 
-    month: 'long', 
+  void today.value // 依赖今天，跨天时刷新标签
+  const options: Intl.DateTimeFormatOptions = {
+    year: 'numeric',
+    month: 'long',
     day: 'numeric',
     weekday: 'long'
   }
-  return now.toLocaleDateString('zh-CN', options)
+  return new Date().toLocaleDateString('zh-CN', options)
 })
 
 const habits = computed(() => habitStore.activeHabits)
 
+const selectedHabit = computed(
+  () => habitStore.habits.find(h => h.id === selectedHabitId.value) ?? null
+)
+
 const completedToday = computed(() => {
-  return habits.value.filter(h => habitStore.hasCheckedInToday(h.id, today)).length
+  return habits.value.filter(h => habitStore.hasCheckin(h.id, today.value)).length
 })
 
 // 初始化应用
-onMounted(async () => {
-  await authStore.init()
+onMounted(() => {
+  authStore.init()
   document.addEventListener('click', handleClickOutside)
 })
 
@@ -149,7 +159,7 @@ onUnmounted(() => {
 
 const handleLogout = () => {
   showUserMenu.value = false
-  selectedHabit.value = null
+  selectedHabitId.value = null
   showCreateModal.value = false
   authStore.logout()
 }
@@ -165,8 +175,32 @@ const handleDeleteAccount = () => {
 
 const handleAccountDeleted = () => {
   showDeleteModal.value = false
-  selectedHabit.value = null
+  selectedHabitId.value = null
   showCreateModal.value = false
+}
+
+const handleExport = async () => {
+  showUserMenu.value = false
+  const result = await db.exportData()
+  if (result) showToast('备份已导出')
+}
+
+const handleImport = async () => {
+  showUserMenu.value = false
+  if (!window.confirm('导入备份将覆盖当前所有账号、习惯和打卡记录，确定继续吗？')) return
+  const result = await db.importData()
+  if (!result.ok) {
+    if (result.error !== 'cancelled') showToast('导入失败，请检查备份文件', 'error')
+    return
+  }
+  showToast('备份已导入')
+  // 当前账号在备份中不存在时回到登录页，否则重新加载该用户数据
+  const currentId = authStore.currentUser?.id
+  if (!currentId || !result.userIds?.includes(currentId)) {
+    authStore.logout()
+  } else {
+    await habitStore.loadUserData()
+  }
 }
 
 // 点击外部关闭下拉菜单
@@ -178,7 +212,7 @@ const handleClickOutside = (e: MouseEvent) => {
 }
 
 const handleHabitClick = (habit: Habit) => {
-  selectedHabit.value = habit
+  selectedHabitId.value = habit.id
 }
 
 const handleEditHabit = (habit: Habit) => {
@@ -188,34 +222,22 @@ const handleEditHabit = (habit: Habit) => {
 
 const handleDeleteHabit = async (habit: Habit) => {
   await habitStore.deleteHabit(habit.id)
-  selectedHabit.value = null
+  selectedHabitId.value = null
 }
 
-const handleSaveHabit = async (data: Partial<Habit>) => {
-  console.log('[App.vue] handleSaveHabit 被调用，传入数据:', data)
-  try {
-    if (data.id) {
-      // 编辑
-      console.log('[App.vue] 调用 updateHabit')
-      await habitStore.updateHabit(data.id, data)
-    } else {
-      // 创建
-      console.log('[App.vue] 调用 addHabit')
-      const newHabit = {
-        id: Date.now().toString(),
-        name: data.name!,
-        icon: data.icon!,
-        color: data.color!,
-        createdAt: new Date().toISOString(),
-        archived: false,
-        order: habitStore.habits.length
-      }
-      console.log('[App.vue] 准备添加的新习惯:', newHabit)
-      await habitStore.addHabit(newHabit)
-    }
-    console.log('[App.vue] 习惯保存成功')
-  } catch (e) {
-    console.error('[App.vue] 保存习惯失败:', e)
+const handleSaveHabit = async (data: Partial<Habit> & HabitPayload) => {
+  if (data.id) {
+    await habitStore.updateHabit(data.id, {
+      name: data.name.trim(),
+      icon: data.icon,
+      color: data.color
+    })
+  } else {
+    await habitStore.addHabit({
+      name: data.name,
+      icon: data.icon,
+      color: data.color
+    })
   }
   closeModal()
 }
@@ -226,26 +248,38 @@ const closeModal = () => {
 }
 </script>
 
-<style>
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
-
-body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  background: #f5f7fa;
-}
-
-#app {
-  width: 100%;
-  min-height: 100vh;
-}
-
+<style scoped>
 .app {
   min-height: 100vh;
   position: relative;
+}
+
+.boot-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.boot-spinner {
+  width: 32px;
+  height: 32px;
+  border: 3px solid rgba(102, 126, 234, 0.2);
+  border-top-color: #667eea;
+  border-radius: 50%;
+  animation: boot-spin 0.8s linear infinite;
+}
+
+.boot-spinner.dark {
+  border-color: rgba(0, 0, 0, 0.08);
+  border-top-color: #667eea;
+  margin: 60px auto;
+}
+
+@keyframes boot-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .home-page {
@@ -329,7 +363,7 @@ body {
   border-radius: 12px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
   padding: 6px;
-  min-width: 160px;
+  min-width: 180px;
   z-index: 200;
 }
 
@@ -365,6 +399,12 @@ body {
   font-size: 16px;
 }
 
+.dropdown-divider {
+  height: 1px;
+  background: #f0f0f0;
+  margin: 4px 8px;
+}
+
 .dropdown-enter-active,
 .dropdown-leave-active {
   transition: all 0.18s ease;
@@ -395,7 +435,7 @@ body {
 .stats {
   font-size: 15px;
   font-weight: 600;
-  color: #4CAF50;
+  color: #4caf50;
 }
 
 .main-content {
@@ -439,7 +479,7 @@ body {
   padding: 14px 22px;
   border-radius: 50px;
   border: none;
-  background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%);
+  background: linear-gradient(135deg, #4caf50 0%, #45a049 100%);
   color: white;
   font-size: 15px;
   font-weight: 600;

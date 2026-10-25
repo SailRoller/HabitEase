@@ -1,18 +1,51 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { User, Habit, CheckinRecord } from './types'
+import type { User, Habit, CheckinRecord } from '../shared/types'
+
+export interface RegisterResult {
+  ok: boolean
+  error?: 'duplicate' | 'invalid'
+}
+
+export interface ImportResult {
+  ok: boolean
+  error?: string
+  userIds?: string[]
+}
+
+export interface RememberedCredential {
+  username: string
+  password: string
+}
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  // 用户相关
-  getUsers: () => ipcRenderer.invoke('db:getUsers'),
-  getUserByUsername: (username: string) => ipcRenderer.invoke('db:getUserByUsername', username),
-  addUser: (user: User) => ipcRenderer.invoke('db:addUser', user),
-  deleteUser: (userId: string) => ipcRenderer.invoke('db:deleteUser', userId),
+  // 用户
+  register: (username: string, password: string): Promise<RegisterResult> =>
+    ipcRenderer.invoke('auth:register', username, password),
+  login: (username: string, password: string): Promise<User | null> =>
+    ipcRenderer.invoke('auth:login', username, password),
+  deleteUser: (userId: string, password: string): Promise<boolean> =>
+    ipcRenderer.invoke('auth:deleteUser', userId, password),
 
-  // 习惯相关
-  getHabits: (userId?: string) => ipcRenderer.invoke('db:getHabits', userId),
-  setHabits: (userId: string, habits: Habit[]) => ipcRenderer.invoke('db:setHabits', userId, habits),
-  
-  // 打卡记录相关
-  getCheckinRecords: (userId?: string) => ipcRenderer.invoke('db:getCheckinRecords', userId),
-  setCheckinRecords: (userId: string, records: CheckinRecord[]) => ipcRenderer.invoke('db:setCheckinRecords', userId, records),
+  // 记住密码（主进程 DPAPI 加密存储）
+  saveRemembered: (username: string, password: string): Promise<boolean> =>
+    ipcRenderer.invoke('auth:saveRemembered', username, password),
+  getRemembered: (): Promise<RememberedCredential | null> =>
+    ipcRenderer.invoke('auth:getRemembered'),
+  clearRemembered: (): Promise<boolean> => ipcRenderer.invoke('auth:clearRemembered'),
+
+  // 习惯（细粒度）
+  getHabits: (userId: string): Promise<Habit[]> => ipcRenderer.invoke('data:getHabits', userId),
+  upsertHabit: (habit: Habit): Promise<boolean> => ipcRenderer.invoke('data:upsertHabit', habit),
+  deleteHabit: (habitId: string): Promise<boolean> => ipcRenderer.invoke('data:deleteHabit', habitId),
+
+  // 打卡记录（细粒度）
+  getCheckinRecords: (userId: string): Promise<CheckinRecord[]> =>
+    ipcRenderer.invoke('data:getCheckinRecords', userId),
+  addCheckin: (record: CheckinRecord): Promise<boolean> => ipcRenderer.invoke('data:addCheckin', record),
+  removeCheckin: (habitId: string, date: string): Promise<boolean> =>
+    ipcRenderer.invoke('data:removeCheckin', habitId, date),
+
+  // 备份
+  exportData: (): Promise<{ filePath: string } | null> => ipcRenderer.invoke('data:export'),
+  importData: (): Promise<ImportResult> => ipcRenderer.invoke('data:import')
 })
